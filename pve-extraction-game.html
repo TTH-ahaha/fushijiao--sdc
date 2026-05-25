@@ -1,0 +1,1141 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>撤离射击 - Extraction Shooter</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{background:#0a0a0a;display:flex;justify-content:center;align-items:center;height:100vh;overflow:hidden;font-family:'Courier New',monospace}
+canvas{image-rendering:pixelated;image-rendering:crisp-edges;border:2px solid #333;cursor:crosshair}
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<script>
+const canvas=document.getElementById('game');
+const ctx=canvas.getContext('2d');
+const W=960,H=640,TILE=32;
+canvas.width=W;canvas.height=H;
+
+function resize(){
+  const s=Math.min((window.innerWidth-20)/W,(window.innerHeight-20)/H);
+  canvas.style.width=(W*s)+'px';canvas.style.height=(H*s)+'px';
+}
+resize();window.addEventListener('resize',resize);
+
+// Input - use e.code for physical key detection (layout-independent)
+const keys={};
+window.addEventListener('keydown',e=>{
+  if(e.isComposing)return;
+  const code=e.code;
+  keys[code]=true;
+  // Only prevent default for game keys
+  if(code.startsWith('Key')||code.startsWith('Arrow')||code==='ShiftLeft'||code==='ShiftRight'||
+     code==='Tab'||code==='KeyE'||code==='KeyR'||code==='KeyG'||code==='KeyH'){
+    e.preventDefault();
+  }
+});
+window.addEventListener('keyup',e=>{
+  keys[e.code]=false;
+  e.preventDefault();
+});
+// Ensure keys reset on blur
+window.addEventListener('blur',()=>{for(const k in keys)keys[k]=false});
+
+const mouse={x:W/2,y:H/2,down:false,right:false,wx:0,wy:0};
+function updateMouse(e){
+  const r=canvas.getBoundingClientRect();
+  mouse.x=(e.clientX-r.left)*(W/r.width);
+  mouse.y=(e.clientY-r.top)*(H/r.height);
+}
+canvas.addEventListener('mousemove',e=>{updateMouse(e)});
+canvas.addEventListener('mousedown',e=>{updateMouse(e);if(e.button===0)mouse.down=true;if(e.button===2)mouse.right=true});
+canvas.addEventListener('mouseup',e=>{if(e.button===0)mouse.down=false;if(e.button===2)mouse.right=false});
+canvas.addEventListener('contextmenu',e=>e.preventDefault());
+// Touch support
+canvas.addEventListener('touchmove',e=>{e.preventDefault();updateMouse(e.touches[0])});
+canvas.addEventListener('touchstart',e=>{e.preventDefault();updateMouse(e.touches[0]);mouse.down=true});
+canvas.addEventListener('touchend',e=>{e.preventDefault();mouse.down=false});
+
+// Audio
+let audioCtx=null;
+try{audioCtx=new(window.AudioContext||window.webkitAudioContext)()}catch(e){}
+function resumeAudio(){
+  if(audioCtx&&audioCtx.state==='suspended'){try{audioCtx.resume()}catch(e){}}
+}
+document.addEventListener('pointerdown',resumeAudio,{once:false});
+document.addEventListener('keydown',resumeAudio,{once:false});
+function snd(f,t,d,v=0.08){
+  if(!audioCtx||audioCtx.state==='closed')return;
+  try{
+    if(audioCtx.state==='suspended')audioCtx.resume();
+    const o=audioCtx.createOscillator(),g=audioCtx.createGain();
+    o.type=t;o.frequency.value=f;g.gain.setValueAtTime(v,audioCtx.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001,audioCtx.currentTime+d);
+    o.connect(g);g.connect(audioCtx.destination);o.start();o.stop(audioCtx.currentTime+d);
+  }catch(e){}
+}
+
+// ==================== GAME DATA ====================
+// Weapon attrs: dmg,rof,mag,spread,spd,color,rarity
+// Recoil: spreadGain(每发扩散增量), spreadMax(上限倍数), spreadRec(恢复速度1/s)
+// Handling: adsSpd(举枪延迟ms), moveSpread(移动散布乘数)
+// Special: pellets(霰弹), penetration(穿甲0-1), soundMul(枪声倍数)
+const WEAPONS={
+  // ===== 手枪 =====
+  pistol:{name:'M1911 手枪',dmg:15,rof:400,mag:7,spread:0.03,spd:12,color:'#aaa',rarity:'common',
+         spreadGain:0.003,spreadMax:1.5,spreadRec:0.08,adsSpd:50,moveSpread:1.3},
+
+  // ===== 冲锋枪 =====
+  uzi:{name:'UZI 冲锋枪',dmg:8,rof:80,mag:25,spread:0.12,spd:14,color:'#ccc',rarity:'common',
+       spreadGain:0.015,spreadMax:3.5,spreadRec:0.04,adsSpd:60,moveSpread:1.2},
+  mp5:{name:'MP5 冲锋枪',dmg:11,rof:100,mag:30,spread:0.08,spd:15,color:'#acf',rarity:'uncommon',
+       spreadGain:0.010,spreadMax:2.8,spreadRec:0.06,adsSpd:55,moveSpread:1.3},
+
+  // ===== 步枪 =====
+  m4:{name:'M4 卡宾枪',dmg:18,rof:150,mag:30,spread:0.06,spd:16,color:'#5a5',rarity:'uncommon',
+      spreadGain:0.008,spreadMax:2.5,spreadRec:0.05,adsSpd:120,moveSpread:2.0},
+  akm:{name:'AKM 突击步枪',dmg:24,rof:180,mag:30,spread:0.09,spd:15,color:'#d82',rarity:'uncommon',
+       spreadGain:0.014,spreadMax:3.2,spreadRec:0.03,adsSpd:140,moveSpread:2.3},
+
+  // ===== 霰弹枪 =====
+  spas12:{name:'SPAS-12 霰弹',dmg:12,rof:600,mag:5,spread:0.25,spd:10,color:'#58f',rarity:'rare',pellets:5,
+          spreadGain:0.02,spreadMax:4.0,spreadRec:0.05,adsSpd:100,moveSpread:2.5},
+  m1014:{name:'M1014 半自动霰弹',dmg:10,rof:350,mag:6,spread:0.22,spd:11,color:'#6af',rarity:'rare',pellets:6,
+         spreadGain:0.018,spreadMax:3.5,spreadRec:0.04,adsSpd:80,moveSpread:2.2},
+
+  // ===== 狙击枪 =====
+  awm:{name:'AWM 狙击枪',dmg:80,rof:1200,mag:3,spread:0.01,spd:22,color:'#c4f',rarity:'epic',
+       spreadGain:0.03,spreadMax:4.0,spreadRec:0.02,adsSpd:280,moveSpread:3.5},
+  m24:{name:'M24 战术狙击',dmg:65,rof:900,mag:5,spread:0.02,spd:20,color:'#b8e',rarity:'epic',
+       spreadGain:0.022,spreadMax:3.5,spreadRec:0.03,adsSpd:200,moveSpread:3.0}
+};
+const ARMORS={none:{name:'无护甲',dr:0},light:{name:'轻甲',dr:0.3},heavy:{name:'重甲',dr:0.6}};
+const ITEMS=[
+  {id:'scrap',name:'废铁',value:20,color:'#888',stack:99},
+  {id:'part',name:'电子元件',value:80,color:'#5a5',stack:20},
+  {id:'gold',name:'金条',value:500,color:'#fc0',stack:5},
+  {id:'usb',name:'加密U盘',value:2000,color:'#c4f',stack:1},
+  {id:'medkit',name:'医疗包',value:100,color:'#f55',stack:3,heal:50},
+  {id:'grenade',name:'手雷',value:150,color:'#f80',stack:2,dmg:100},
+  {id:'scanner',name:'扫描手雷',value:300,color:'#0ff',stack:2,scan:true},
+  {id:'sensor',name:'心跳传感器',value:400,color:'#f0f',stack:1,sensor:true},
+  {id:'flare',name:'侦查信号弹',value:250,color:'#ff0',stack:2,flare:true}
+];
+
+// ==================== STATE ====================
+const STATE={MENU:0,LOADOUT:1,PLAYING:2,INV:3,EXTRACTED:4,DEAD:5};
+let gs=STATE.MENU,msgText='',msgTimer=0;
+let stash=[],stashGold=100;
+let loadout={weapon:'pistol',armor:'none',backpack:8};
+let player,enemies,bullets,pickups,particles,grenades;
+let cam={x:0,y:0},mapData,extZones,gTime=0;
+let backpack=[],secure=[],bpMax=8;
+const MAP_W=100,MAP_H=80;
+function rnd(a,b){return a+Math.random()*(b-a)}
+function rndi(a,b){return Math.floor(rnd(a,b))}
+
+// Init stash
+function initStash(){
+  stash=[{item:'medkit',qty:2},{item:'scrap',qty:5}];
+}
+initStash();
+
+// ==================== MAP ====================
+function genMap(){
+  mapData=Array(MAP_H).fill(null).map(()=>Array(MAP_W).fill(0));
+  for(let y=0;y<MAP_H;y++)for(let x=0;x<MAP_W;x++){
+    if(x===0||y===0||x===MAP_W-1||y===MAP_H-1){mapData[y][x]=1;continue}
+    const r=Math.random();
+    if(r<0.04)mapData[y][x]=1;
+    else if(r<0.06)mapData[y][x]=2;
+  }
+  bld(8,5,12,10);bld(50,30,20,15);bld(70,55,15,12);bld(30,50,10,8);bld(65,10,8,8);
+  for(let y=MAP_H-8;y<MAP_H-2;y++)for(let x=3;x<10;x++)if(mapData[y][x]===0)mapData[y][x]=3;
+  extZones=[
+    {x:MAP_W-8,y:MAP_H-8,w:5,h:5,type:'free',active:true,label:'A-免费撤离'},
+    {x:MAP_W-8,y:3,w:5,h:5,type:'paid',active:true,cost:500,label:'B-$500撤离'},
+    {x:3,y:3,w:5,h:5,type:'timed',active:false,timer:900,label:'C-15分钟后'}
+  ];
+  extZones.forEach(ez=>{
+    for(let y=ez.y;y<ez.y+ez.h;y++)for(let x=ez.x;x<ez.x+ez.w;x++)
+      if(y>=0&&y<MAP_H&&x>=0&&x<MAP_W)mapData[y][x]=4;
+  });
+}
+function bld(bx,by,bw,bh){
+  for(let y=by;y<by+bh;y++)for(let x=bx;x<bx+bw;x++){
+    if(y>0&&y<MAP_H-1&&x>0&&x<MAP_W-1){
+      if(x===bx||y===by||x===bx+bw-1||y===by+bh-1)mapData[y][x]=1;
+    }
+  }
+  const dx=bx+Math.floor(bw/2);mapData[by][dx]=0;mapData[by+bh-1][dx]=0;
+}
+
+function isSolid(tx,ty){
+  if(ty<0||ty>=MAP_H||tx<0||tx>=MAP_W)return true;
+  const t=mapData[ty][tx];
+  return t===1||t===2;
+}
+
+// ==================== FOG OF WAR ====================
+let fogState=[];        // MAP_H x MAP_W: 0=dark 1=memory 2=active
+let visibleCells=[];    // currently active cells for fast reset
+let soundMarkers=[];    // {x,y,type,timer,life}
+let visionRadius=280;   // current vision radius (dynamic)
+let visionAngle=120;    // current vision angle in degrees (dynamic)
+let fogTimer=0;         // throttles ray casting (every 3 frames)
+let sensorActive=0;     // heartbeat sensor remaining time
+let sensorDir=0;        // direction to nearest enemy (from sensor)
+let flareActive=0;      // recon flare remaining time
+let flareBoost=0;       // vision multiplier from flare
+
+// DDA raycast - returns array of visible {tx,ty} cells
+function raycast(ox,oy,angle,maxDist){
+  const cells=[],dx=Math.cos(angle),dy=Math.sin(angle);
+  let x=ox,y=oy,tx=Math.floor(x/TILE),ty=Math.floor(y/TILE);
+  if(tx<0||tx>=MAP_W||ty<0||ty>=MAP_H)return cells;
+  const stepX=dx>0?1:-1,stepY=dy>0?1:-1;
+  const tDeltaX=dx===0?Infinity:Math.abs(TILE/dx);
+  const tDeltaY=dy===0?Infinity:Math.abs(TILE/dy);
+  let tMaxX,tMaxY;
+  if(dx>0)tMaxX=((tx+1)*TILE-x)/dx;else if(dx<0)tMaxX=(tx*TILE-x)/dx;else tMaxX=Infinity;
+  if(dy>0)tMaxY=((ty+1)*TILE-y)/dy;else if(dy<0)tMaxY=(ty*TILE-y)/dy;else tMaxY=Infinity;
+  let dist=0;
+  while(dist<maxDist&&cells.length<200){
+    cells.push({tx,ty});
+    if(isSolid(tx,ty))break;
+    if(tMaxX<tMaxY){dist=tMaxX;tMaxX+=tDeltaX;tx+=stepX}else{dist=tMaxY;tMaxY+=tDeltaY;ty+=stepY}
+    if(tx<0||tx>=MAP_W||ty<0||ty>=MAP_H)break;
+  }
+  return cells;
+}
+
+function updateFog(){
+  if(!player||!player.alive)return;
+
+  // Dynamic vision based on player state
+  const moving=keys['KeyW']||keys['KeyS']||keys['KeyA']||keys['KeyD']||
+               keys['ArrowUp']||keys['ArrowDown']||keys['ArrowLeft']||keys['ArrowRight'];
+  const sprinting=keys['ShiftLeft']||keys['ShiftRight'];
+  const isMoving=!!moving;
+
+  if(sprinting){visionRadius=180;visionAngle=80}
+  else if(isMoving){visionRadius=280;visionAngle=120}
+  else{visionRadius=360;visionAngle=150} // stationary = wider
+  if(player.reloading){visionRadius=Math.min(visionRadius,220);visionAngle=Math.min(visionAngle,100)}
+  if(player.inv>0){visionRadius=Math.min(visionRadius,200);visionAngle=Math.min(visionAngle,100)}
+
+  // Flare boost
+  if(flareActive>0){visionRadius=Math.round(visionRadius*1.8);visionAngle=Math.min(180,Math.round(visionAngle*1.2))}
+
+  // Reset previously visible cells to memory
+  for(const c of visibleCells){
+    if(fogState[c.ty]&&fogState[c.ty][c.tx]===2)fogState[c.ty][c.tx]=1;
+  }
+  visibleCells=[];
+
+  // Cast rays in cone
+  const halfAngle=visionAngle/2;
+  const stepDeg=3; // ray every 3 degrees
+  const rays=Math.ceil(visionAngle/stepDeg);
+  const baseAngle=player.angle;
+
+  for(let i=0;i<rays;i++){
+    const a=baseAngle-(halfAngle*Math.PI/180)+i*(stepDeg*Math.PI/180);
+    const cells=raycast(player.x,player.y,a,visionRadius);
+    for(const c of cells){
+      if(fogState[c.ty]&&fogState[c.ty][c.tx]!==2){
+        fogState[c.ty][c.tx]=2;
+        visibleCells.push(c);
+      }
+    }
+  }
+}
+
+function isVisible(wx,wy){
+  const tx=Math.floor(wx/TILE),ty=Math.floor(wy/TILE);
+  if(ty<0||ty>=MAP_H||tx<0||tx>=MAP_W)return false;
+  // Check tile state AND distance (for entities near player but behind walls)
+  if(fogState[ty][tx]===2)return true;
+  // Also check direct distance for entities very close to player
+  const pdx=wx-player.x,pdy=wy-player.y;
+  if(pdx*pdx+pdy*pdy<60*60)return true; // 60px = very close
+  return false;
+}
+
+function addSoundMarker(x,y,type){
+  const dx=x-player.x,dy=y-player.y;
+  const dist=Math.sqrt(dx*dx+dy*dy);
+  if(dist>600)return; // too far to hear
+  let life=1.5,color='#ff0',symbol='?';
+  if(type==='gunshot'){life=1.5;color='#f80';symbol='?'}
+  else if(type==='footstep'){life=0.8;color='#ff0';symbol='~'}
+  else if(type==='roar'){life=2.5;color='#f44';symbol='!'}
+  else if(type==='explosion'){life=1.2;color='#f80';symbol='*'}
+  soundMarkers.push({x,y,type,symbol,color,life,timer:life});
+}
+
+// ==================== PLAYER ====================
+class Player{
+  constructor(){
+    this.x=6*TILE;this.y=(MAP_H-5)*TILE;this.w=20;this.h=20;this.spd=3;
+    this.angle=0;this.hp=100;this.maxHp=100;this.stamina=100;this.maxStamina=100;
+    this.wep='pistol';this.ammo=0;this.armor='none';this.lastShot=0;
+    this.reloading=false;this.reloadStart=0;this.alive=true;this.inv=0;
+    this.cSpread=0; // current dynamic spread (for recoil)
+    this.ads=false;  // aim down sights active
+    this.adsT=0;     // ADS progress 0-1
+  }
+  init(ld){this.wep=ld.weapon;this.ammo=ld.ammo;this.armor=ld.armor;this.hp=this.maxHp;this.stamina=this.maxStamina;this.alive=true;this.lastShot=0;this.reloading=false;this.inv=0;this.cSpread=0;this.ads=false;this.adsT=0;bpMax=ld.backpack}
+  update(dt){
+    if(!this.alive)return;
+    if(this.inv>0)this.inv-=dt;
+
+    // ADS state (process before movement for speed limit)
+    const sprinting=keys['ShiftLeft']||keys['ShiftRight'];
+    const wDef=WEAPONS[this.wep];
+    if(mouse.right&&!sprinting&&!this.reloading){this.ads=true}else{this.ads=false}
+    const adsRate=2.5/(((wDef.adsSpd||100)/1000)||0.05);
+    if(this.ads){this.adsT=Math.min(1,this.adsT+adsRate*dt)}
+    else{this.adsT=Math.max(0,this.adsT-8*dt)}
+
+    // Movement
+    let dx=0,dy=0;
+    let spd=this.spd;
+    // ADS movement penalty
+    if(this.adsT>0.15){spd*=0.35+(1-this.adsT)*0.65}
+    if(keys['ShiftLeft']||keys['ShiftRight']){
+      if(this.stamina>0){spd*=1.65;this.stamina=Math.max(0,this.stamina-25*dt)}
+    }else{this.stamina=Math.min(this.maxStamina,this.stamina+12*dt)}
+    if(keys['KeyW']||keys['ArrowUp'])dy=-1;
+    if(keys['KeyS']||keys['ArrowDown'])dy=1;
+    if(keys['KeyA']||keys['ArrowLeft'])dx=-1;
+    if(keys['KeyD']||keys['ArrowRight'])dx=1;
+    if(dx!==0&&dy!==0){dx*=0.7071;dy*=0.7071}
+    const nx=this.x+dx*spd*dt*60;
+    const ny=this.y+dy*spd*dt*60;
+    if(!this.col(nx,this.y))this.x=nx;
+    if(!this.col(this.x,ny))this.y=ny;
+    // Clamp to map
+    this.x=Math.max(TILE,Math.min(MAP_W*TILE-TILE,this.x));
+    this.y=Math.max(TILE,Math.min(MAP_H*TILE-TILE,this.y));
+    // Aim
+    mouse.wx=mouse.x+cam.x;mouse.wy=mouse.y+cam.y;
+    this.angle=Math.atan2(mouse.wy-this.y,mouse.wx-this.x);
+
+    // Aim assist - only when ADS progress > 0.4
+    if(this.adsT>0.4){
+      let bestEn=null,bestAngle=Infinity;
+      enemies.forEach(e=>{
+        if(!e.alive)return;
+        if(!isVisible(e.x,e.y))return;
+        const edx=e.x-this.x,edy=e.y-this.y,ed=Math.sqrt(edx*edx+edy*edy);
+        if(ed<20)return;
+        const eAngle=Math.atan2(edy,edx);
+        let diff=Math.abs(this.angle-eAngle);
+        if(diff>Math.PI)diff=Math.PI*2-diff;
+        // Weapon-specific threshold
+        let thr=15*Math.PI/180;
+        if(wDef.spreadGain<=0.005)thr=10*Math.PI/180;  // sniper: precise
+        else if(wDef.spreadGain>=0.015)thr=20*Math.PI/180; // SMG/shotgun: generous
+        if(diff<thr&&diff<bestAngle){bestAngle=diff;bestEn=e}
+      });
+      if(bestEn){
+        const eAngle=Math.atan2(bestEn.y-this.y,bestEn.x-this.x);
+        let diff=eAngle-this.angle;
+        if(diff>Math.PI)diff-=Math.PI*2;if(diff<-Math.PI)diff+=Math.PI*2;
+        this.angle+=diff*0.08; // gentle 8% pull per frame
+      }
+    }
+
+    // Spread decay over time
+    if(this.cSpread>0){
+      this.cSpread=Math.max(0,this.cSpread-wDef.spreadRec*dt);
+    }
+
+    // Reload timer (weapon-specific)
+    const reloadTime=wDef.reloadSpd||1500;
+    if(this.reloading&&gTime-this.reloadStart>reloadTime/1000){
+      this.ammo=wDef.mag;this.reloading=false;
+    }
+    // Shoot
+    if(mouse.down&&!this.reloading){
+      if(this.ammo<=0){this.startReload()}
+      else if(gTime-this.lastShot>=wDef.rof/1000){this.lastShot=gTime;this.fire(wDef)}
+    }
+    // Actions
+    if(keys['KeyR']){keys['KeyR']=false;if(!this.reloading&&this.ammo<WEAPONS[this.wep].mag)this.startReload()}
+    if(keys['KeyE']){keys['KeyE']=false;tryInteract()}
+    if(keys['KeyG']){keys['KeyG']=false;if(!throwScanner())throwGrenade()} // scanner priority
+    if(keys['KeyK']){keys['KeyK']=false;useSensor()}
+    if(keys['KeyF']){keys['KeyF']=false;useFlare()}
+    if(keys['Tab']){keys['Tab']=false;gs=STATE.INV}
+    if(keys['KeyH']){keys['KeyH']=false;useMedkit()}
+    // Auto pickup
+    autoPickup();
+  }
+  startReload(){if(this.reloading)return;this.reloading=true;this.reloadStart=gTime;snd(400,'sine',1.4,0.03)}
+  fire(w){
+    this.ammo--;
+    snd(150+Math.random()*100,'square',0.08,0.12);
+
+    // Effective spread: base + recoil buildup
+    let effSpread=w.spread+this.cSpread;
+    // ADS tightens spread linearly with progress
+    if(this.adsT>0){
+      // At adsT=1, spread is reduced to 5% of normal (tight line)
+      const adsFactor=1-this.adsT*0.95;
+      effSpread*=adsFactor;
+    }
+    // Movement penalty (when not fully ADS'd)
+    const moving=keys['KeyW']||keys['KeyS']||keys['KeyA']||keys['KeyD']||
+                 keys['ArrowUp']||keys['ArrowDown']||keys['ArrowLeft']||keys['ArrowRight'];
+    if(moving&&this.adsT<0.5)effSpread*=(w.moveSpread||2.0);
+    // Sprint penalty
+    if(keys['ShiftLeft']||keys['ShiftRight'])effSpread*=2.5;
+
+    const pellets=w.pellets||1;
+    for(let i=0;i<pellets;i++){
+      const a=this.angle+(Math.random()-0.5)*effSpread*2;
+      bullets.push({
+        x:this.x+Math.cos(this.angle)*12,y:this.y+Math.sin(this.angle)*12,
+        vx:Math.cos(a)*w.spd,vy:Math.sin(a)*w.spd,
+        dmg:w.dmg,color:w.color,life:1.5,fromPlayer:true
+      });
+    }
+    spawnP(this.x,this.y,this.angle+Math.PI,3,'#ff0');
+
+    // Recoil: increase current spread
+    this.cSpread=Math.min(w.spread*(w.spreadMax||2),this.cSpread+(w.spreadGain||0.01));
+  }
+  col(x,y){
+    const r=this.w/2;
+    return isSolid(Math.floor((x-r)/TILE),Math.floor((y-r)/TILE))||
+           isSolid(Math.floor((x+r)/TILE),Math.floor((y-r)/TILE))||
+           isSolid(Math.floor((x-r)/TILE),Math.floor((y+r)/TILE))||
+           isSolid(Math.floor((x+r)/TILE),Math.floor((y+r)/TILE))||
+           isSolid(Math.floor(x/TILE),Math.floor(y/TILE));
+  }
+  takeDmg(dmg){
+    if(!this.alive||this.inv>0)return;
+    const dr=ARMORS[this.armor].dr;
+    this.hp-=Math.round(dmg*(1-dr));this.inv=0.15;
+    snd(80,'sawtooth',0.1,0.12);
+    spawnP(this.x,this.y,0,6,'#f44');
+    if(this.hp<=0){this.alive=false;this.hp=0;onDeath()}
+  }
+}
+
+// ==================== ENEMIES ====================
+class Enemy{
+  constructor(x,y,type){
+    this.x=x;this.y=y;this.w=20;this.h=20;this.type=type;
+    this.angle=0;this.lastShot=0;this.alive=true;
+    this.state='patrol';this.pWait=rnd(1,3);
+    this.pTarget={x:x+rnd(-200,200),y:y+rnd(-200,200)};
+    this.alertT=0;this.spawned2=false;
+    if(type==='soldier'){this.hp=50;this.mhp=50;this.spd=1.2;this.dmg=10;this.rof=0.8;this.range=280;this.color='#e44'}
+    else if(type==='assault'){this.hp=80;this.mhp=80;this.spd=2.6;this.dmg=15;this.rof=0.4;this.range=180;this.color='#e84'}
+    else if(type==='heavy'){this.hp=200;this.mhp=200;this.spd=0.8;this.dmg=25;this.rof=1.2;this.range=240;this.color='#a22'}
+    else if(type==='boss'){this.hp=800;this.mhp=800;this.spd=1.0;this.dmg=30;this.rof=0.6;this.range=340;this.color='#f0f'}
+  }
+  update(dt){
+    if(!this.alive)return;
+    const pdx=player.x-this.x,pdy=player.y-this.y,pdist=Math.sqrt(pdx*pdx+pdy*pdy);
+    this.angle=Math.atan2(pdy,pdx);
+    // State machine
+    if(this.state==='patrol'){
+      if(pdist<this.range*0.7){this.state='alert';this.alertT=1.5}
+    }else if(this.state==='alert'){
+      this.alertT-=dt;
+      if(pdist<this.range*0.5||this.alertT<=0)this.state='combat';
+    }else if(this.state==='combat'){
+      if(pdist>this.range*1.6){this.state='patrol';this.pTarget={x:this.x+rnd(-200,200),y:this.y+rnd(-200,200)};this.pWait=rnd(1,3)}
+    }
+    // Behavior
+    if(this.state==='patrol'){
+      const tdx=this.pTarget.x-this.x,tdy=this.pTarget.y-this.y,td=Math.sqrt(tdx*tdx+tdy*tdy);
+      if(td<20){this.pWait-=dt;if(this.pWait<=0){this.pTarget={x:this.x+rnd(-200,200),y:this.y+rnd(-200,200)};this.pWait=rnd(1,3)}}
+      else{const s=this.spd*dt*60;this.x+=(tdx/td)*s;this.y+=(tdy/td)*s}
+    }else{
+      this.angle=Math.atan2(pdy,pdx);
+      const ideal=this.range*0.55;
+      // Assault footstep sounds when charging
+      if(this.type==='assault'&&!isVisible(this.x,this.y)&&Math.random()<dt*3){
+        addSoundMarker(this.x,this.y,'footstep');
+      }
+      if(pdist<ideal*0.4&&this.type!=='assault'){
+        const s=this.spd*dt*60;this.x-=(pdx/pdist)*s;this.y-=(pdy/pdist)*s;
+      }else if(pdist>ideal*0.9){
+        const s=this.spd*dt*60,nx=this.x+(pdx/pdist)*s,ny=this.y+(pdy/pdist)*s;
+        if(!this.col(nx,this.y))this.x=nx;if(!this.col(this.x,ny))this.y=ny;
+      }
+      // Shoot
+      if(gTime-this.lastShot>=this.rof){
+        this.lastShot=gTime;
+        const a=this.angle+(Math.random()-0.5)*0.18;
+        bullets.push({x:this.x,y:this.y,vx:Math.cos(a)*6,vy:Math.sin(a)*6,dmg:this.dmg,color:'#f66',life:2.2,fromPlayer:false});
+        snd(200,'square',0.06,0.06);
+        if(!isVisible(this.x,this.y))addSoundMarker(this.x,this.y,'gunshot');
+      }
+    }
+    // Clamp
+    this.x=Math.max(TILE,Math.min(MAP_W*TILE-TILE,this.x));
+    this.y=Math.max(TILE,Math.min(MAP_H*TILE-TILE,this.y));
+    // Boss phase 2
+    if(this.type==='boss'&&this.hp<this.mhp*0.5&&!this.spawned2){
+      this.spawned2=true;
+      for(let i=0;i<3;i++)enemies.push(new Enemy(this.x+rnd(-120,120),this.y+rnd(-120,120),'assault'));
+      showMsg('[!] Boss 进入阶段2 - 增援已到达！');
+      addSoundMarker(this.x,this.y,'roar');
+    }
+  }
+  col(x,y){
+    const r=this.w/2;
+    return isSolid(Math.floor((x-r)/TILE),Math.floor((y-r)/TILE))||
+           isSolid(Math.floor((x+r)/TILE),Math.floor((y-r)/TILE))||
+           isSolid(Math.floor((x-r)/TILE),Math.floor((y+r)/TILE))||
+           isSolid(Math.floor((x+r)/TILE),Math.floor((y+r)/TILE));
+  }
+  takeDmg(dmg){
+    this.hp-=dmg;snd(80,'sawtooth',0.06,0.08);
+    spawnP(this.x,this.y,0,3,'#f80');this.state='combat';
+    if(this.hp<=0){this.alive=false;this.hp=0;snd(50,'sawtooth',0.25,0.4);dropLoot(this.x,this.y,this.type);if(this.type==='boss'){snd(25,'square',0.3,0.6);showMsg('[!!!] Boss 已击杀！')}}
+  }
+}
+
+// ==================== SPAWNING ====================
+function spawnEnemies(){
+  const blocked=(ex,ey)=>isSolid(Math.floor(ex/TILE),Math.floor(ey/TILE));
+  for(let i=0;i<12;i++){let x,y,t=0;do{x=rnd(8,MAP_W-8)*TILE;y=rnd(8,MAP_H-8)*TILE;t++}while(blocked(x,y)&&t<100);if(t<100)enemies.push(new Enemy(x,y,'soldier'))}
+  for(let i=0;i<6;i++){let x,y,t=0;do{x=rnd(25,60)*TILE;y=rnd(25,60)*TILE;t++}while(blocked(x,y)&&t<100);if(t<100)enemies.push(new Enemy(x,y,'assault'))}
+  for(let i=0;i<3;i++){let x,y,t=0;do{x=rnd(55,82)*TILE;y=rnd(45,72)*TILE;t++}while(blocked(x,y)&&t<100);if(t<100)enemies.push(new Enemy(x,y,'heavy'))}
+  enemies.push(new Enemy(69*TILE,14*TILE,'boss'));
+}
+function spawnMapLoot(){
+  for(let i=0;i<35;i++){
+    let x,y,t=0;do{x=rnd(5,MAP_W-5)*TILE;y=rnd(5,MAP_H-5)*TILE;t++}while(t<100&&isSolid(Math.floor(x/TILE),Math.floor(y/TILE)));
+    const r=Math.random();let l;
+    if(r<0.35)l={id:'scrap',qty:rndi(1,5),color:'#888'};
+    else if(r<0.6)l={id:'part',qty:rndi(1,3),color:'#5a5'};
+    else if(r<0.78)l={id:'medkit',qty:1,color:'#f55'};
+    else if(r<0.88)l={id:'grenade',qty:1,color:'#f80'};
+    else if(r<0.94)l={id:'scanner',qty:1,color:'#0ff'};
+    else if(r<0.98)l={id:'flare',qty:1,color:'#ff0'};
+    else l={id:'gold',qty:1,color:'#fc0'};
+    pickups.push({x,y,type:'item',item:l.id,qty:l.qty,color:l.color});
+  }
+  [{k:'uzi',x:30,y:40},{k:'mp5',x:35,y:42},{k:'m4',x:55,y:45},{k:'akm',x:58,y:48},
+   {k:'spas12',x:68,y:15},{k:'m1014',x:70,y:18},{k:'awm',x:72,y:10},{k:'m24',x:75,y:12}].forEach(wp=>{
+    pickups.push({x:wp.x*TILE,y:wp.y*TILE,type:'weapon',weapon:wp.k,color:WEAPONS[wp.k].color});
+  });
+}
+function dropLoot(x,y,type){
+  const tbl={
+    soldier:[{id:'scrap',qty:rndi(1,3)},{id:'medkit',qty:1,p:0.2},{id:'scanner',qty:1,p:0.05}],
+    assault:[{id:'scrap',qty:rndi(1,4)},{id:'part',qty:1,p:0.4},{id:'grenade',qty:1,p:0.15},{id:'flare',qty:1,p:0.08}],
+    heavy:[{id:'part',qty:rndi(1,3)},{id:'gold',qty:1,p:0.5},{id:'medkit',qty:1,p:0.3},{id:'scanner',qty:1,p:0.15},{id:'sensor',qty:1,p:0.1}],
+    boss:[{id:'gold',qty:rndi(3,6)},{id:'usb',qty:1},{id:'grenade',qty:3},{id:'scanner',qty:2},{id:'sensor',qty:1},{weapon:['spas12','m1014','awm','m24','akm'][rndi(0,4)]}]
+  };
+  (tbl[type]||[]).forEach(e=>{
+    if(e.p&&Math.random()>e.p)return;
+    if(e.weapon)pickups.push({x:x+rnd(-25,25),y:y+rnd(-25,25),type:'weapon',weapon:e.weapon,color:WEAPONS[e.weapon].color});
+    else if(e.id)pickups.push({x:x+rnd(-25,25),y:y+rnd(-25,25),type:'item',item:e.id,qty:e.qty||1,color:ITEMS.find(i=>i.id===e.id)?.color||'#fff'});
+  });
+}
+function spawnP(x,y,angle,count,color){
+  for(let i=0;i<count;i++){
+    const a=angle===0?Math.random()*Math.PI*2:angle+(Math.random()-0.5)*1.2;
+    particles.push({x,y,vx:Math.cos(a)*rnd(1,5),vy:Math.sin(a)*rnd(1,5),life:0.25+Math.random()*0.35,color});
+  }
+}
+
+// ==================== ACTIONS ====================
+function autoPickup(){
+  for(let i=pickups.length-1;i>=0;i--){
+    const p=pickups[i],dx=player.x-p.x,dy=player.y-p.y;
+    if(dx*dx+dy*dy<35*35){
+      if(p.type==='weapon'){
+        if(player.wep!=='pistol')pickups.push({x:p.x,y:p.y+30,type:'weapon',weapon:player.wep,color:WEAPONS[player.wep].color});
+        player.wep=p.weapon;player.ammo=WEAPONS[p.weapon].mag;player.reloading=false;
+        showMsg('拾取: '+WEAPONS[p.weapon].name);
+      }else if(p.type==='item'){
+        const def=ITEMS.find(ii=>ii.id===p.item);if(!def)continue;
+        const ex=backpack.find(ii=>ii.id===p.item&&ii.qty<(def.stack||99));
+        if(ex)ex.qty+=p.qty;
+        else if(backpack.length<bpMax)backpack.push({id:p.item,qty:p.qty});
+        else{showMsg('[!] 背包已满');continue}
+        showMsg('拾取: '+def.name+' x'+p.qty);
+      }
+      snd(600,'sine',0.05,0.12);pickups.splice(i,1);
+    }
+  }
+}
+function tryInteract(){
+  for(const ez of extZones){
+    if(!ez.active)continue;
+    if(player.x>ez.x*TILE&&player.x<(ez.x+ez.w)*TILE&&player.y>ez.y*TILE&&player.y<(ez.y+ez.h)*TILE){
+      if(ez.type==='paid'){
+        const g=backpack.filter(ii=>ii.id==='gold').reduce((s,ii)=>s+ii.qty*500,0)+stashGold;
+        if(g<ez.cost){showMsg('[!] 需要 $500 才能撤离');return}
+        stashGold=Math.max(0,g-ez.cost);
+      }
+      onExtract();return;
+    }
+  }
+  showMsg('附近没有可交互的对象');
+}
+function throwScanner(){
+  const idx=backpack.findIndex(ii=>ii.id==='scanner'&&ii.qty>0);
+  if(idx<0)return false;
+  backpack[idx].qty--;if(backpack[idx].qty<=0)backpack.splice(idx,1);
+  // Scanner flies like grenade but reveals enemies on explosion
+  grenades.push({x:player.x+Math.cos(player.angle)*30,y:player.y+Math.sin(player.angle)*30,
+    vx:Math.cos(player.angle)*9,vy:Math.sin(player.angle)*9,timer:1.4,boom:false,isScanner:true});
+  showMsg('扫描手雷已投出');
+  return true;
+}
+function useSensor(){
+  const idx=backpack.findIndex(ii=>ii.id==='sensor'&&ii.qty>0);
+  if(idx<0){showMsg('[!] 没有心跳传感器');return}
+  backpack[idx].qty--;if(backpack[idx].qty<=0)backpack.splice(idx,1);
+  sensorActive=8;
+  snd(200,'sine',0.3,0.4);
+  showMsg('心跳传感器激活 8秒');
+}
+function useFlare(){
+  const idx=backpack.findIndex(ii=>ii.id==='flare'&&ii.qty>0);
+  if(idx<0){showMsg('[!] 没有信号弹');return}
+  backpack[idx].qty--;if(backpack[idx].qty<=0)backpack.splice(idx,1);
+  flareActive=8;flareBoost=1;
+  snd(500,'sine',0.5,0.3);
+  showMsg('信号弹已发射！视野扩大 8秒');
+}
+function throwGrenade(){
+  const idx=backpack.findIndex(ii=>ii.id==='grenade'&&ii.qty>0);
+  if(idx<0){showMsg('[!] 没有手雷');return}
+  backpack[idx].qty--;if(backpack[idx].qty<=0)backpack.splice(idx,1);
+  grenades.push({x:player.x+Math.cos(player.angle)*30,y:player.y+Math.sin(player.angle)*30,
+    vx:Math.cos(player.angle)*9,vy:Math.sin(player.angle)*9,timer:1.6,boom:false});
+}
+function useMedkit(){
+  const idx=backpack.findIndex(ii=>ii.id==='medkit'&&ii.qty>0);
+  if(idx<0)return;
+  player.hp=Math.min(player.maxHp,player.hp+ITEMS.find(i=>i.id==='medkit').heal);
+  backpack[idx].qty--;if(backpack[idx].qty<=0)backpack.splice(idx,1);
+  snd(300,'sine',0.15,0.2);
+  showMsg('使用医疗包 +50HP');
+}
+function onExtract(){
+  const totalVal=backpack.reduce((s,i)=>{const d=ITEMS.find(dd=>dd.id===i.id);return s+(d?.value||0)*i.qty},0);
+  backpack.forEach(i=>{const ex=stash.find(s=>s.item===i.id);if(ex)ex.qty+=i.qty;else stash.push({item:i.id,qty:i.qty})});
+  secure.forEach(i=>{const ex=stash.find(s=>s.item===i.id);if(ex)ex.qty+=i.qty;else stash.push({item:i.id,qty:i.qty})});
+  stashGold+=totalVal;
+  showMsg('撤离成功！获得 $'+totalVal);
+  gs=STATE.EXTRACTED;
+}
+function onDeath(){
+  secure.forEach(i=>{const ex=stash.find(s=>s.item===i.id);if(ex)ex.qty+=i.qty;else stash.push({item:i.id,qty:i.qty})});
+  showMsg('你死了 - 安全箱物品已保留');
+  gs=STATE.DEAD;
+}
+function showMsg(m){msgText=m;msgTimer=2.5}
+
+// ==================== GAME FLOW ====================
+function startGame(){
+  player=new Player();
+  loadout.ammo=WEAPONS[loadout.weapon].mag;
+  player.init(loadout);
+  enemies=[];bullets=[];pickups=[];particles=[];grenades=[];
+  backpack=[];secure=[];gTime=0;msgText='';msgTimer=0;
+  fogState=Array(MAP_H).fill(null).map(()=>Array(MAP_W).fill(0));
+  visibleCells=[];soundMarkers=[];fogTimer=0;
+  visionRadius=280;visionAngle=120;
+  sensorActive=0;sensorDir=0;flareActive=0;flareBoost=0;
+  genMap();spawnEnemies();spawnMapLoot();
+  updateFog(); // immediate first fog
+  gs=STATE.PLAYING;
+  showMsg('已部署 - 找到撤离点并按E撤离');
+}
+
+// ==================== RENDER ====================
+function drMap(){
+  const sTX=Math.max(0,Math.floor(cam.x/TILE)),sTY=Math.max(0,Math.floor(cam.y/TILE));
+  const eTX=Math.min(MAP_W,sTX+Math.ceil(W/TILE)+2),eTY=Math.min(MAP_H,sTY+Math.ceil(H/TILE)+2);
+  for(let ty=sTY;ty<eTY;ty++){
+    for(let tx=sTX;tx<eTX;tx++){
+      const sx=tx*TILE-cam.x,sy=ty*TILE-cam.y,t=mapData[ty][tx];
+      if(t===0){ctx.fillStyle='#2a2a1a';ctx.fillRect(sx,sy,TILE,TILE)}
+      else if(t===3){ctx.fillStyle='#353515';ctx.fillRect(sx,sy,TILE,TILE)}
+      else if(t===1){ctx.fillStyle='#555';ctx.fillRect(sx,sy,TILE,TILE);ctx.fillStyle='#666';ctx.fillRect(sx+2,sy+2,TILE-4,TILE-4)}
+      else if(t===2){ctx.fillStyle='#224466';ctx.fillRect(sx,sy,TILE,TILE)}
+      else if(t===4){ctx.fillStyle='#064620';ctx.fillRect(sx,sy,TILE,TILE);ctx.fillStyle='#0a8';ctx.fillRect(sx+4,sy+4,TILE-8,TILE-8)}
+    }
+  }
+  // Grid lines for ground
+  ctx.strokeStyle='#ffffff08';ctx.lineWidth=0.5;
+  for(let ty=sTY;ty<eTY;ty++)for(let tx=sTX;tx<eTX;tx++){
+    if(mapData[ty][tx]===0||mapData[ty][tx]===3||mapData[ty][tx]===4){
+      ctx.strokeRect(tx*TILE-cam.x,ty*TILE-cam.y,TILE,TILE);
+    }
+  }
+}
+
+function drawEntity(x,y,w,h,color,innerColor){
+  const sx=x-cam.x,sy=y-cam.y;
+  ctx.fillStyle=color;ctx.fillRect(sx-w/2,sy-h/2,w,h);
+  if(innerColor){ctx.fillStyle=innerColor;ctx.fillRect(sx-w/2+3,sy-h/2+3,w-6,h-6)}
+}
+function drawGun(x,y,angle,len,color){
+  const sx=x-cam.x,sy=y-cam.y;
+  const gx=sx+Math.cos(angle)*len*0.7,gy=sy+Math.sin(angle)*len*0.7;
+  ctx.fillStyle=color;ctx.fillRect(gx-2,gy-1.5,len,3);
+}
+
+function drPlayer(){
+  if(!player||!player.alive)return;
+  if(player.inv>0&&Math.floor(player.inv*30)%2===0)return;
+  drawEntity(player.x,player.y,22,22,'#2288cc','#44aaff');
+  drawGun(player.x,player.y,player.angle,14,WEAPONS[player.wep].color);
+  // Crosshair - dynamic size based on spread + ADS state
+  const mx=mouse.x,my=mouse.y;
+  const wDef=WEAPONS[player.wep];
+  const adsT=player.adsT||0;
+  // Spread gap shrinks with ADS progress
+  const spreadVal=player.cSpread||0;
+  const adsFactor=1-adsT*0.95; // at adsT=1, gap is 5% of normal
+  const baseGap=4, extraGap=spreadVal*60*adsFactor;
+  const gap=baseGap+extraGap;
+  // ADS color shift: white -> green
+  const r=Math.round(255*(1-adsT)),g=Math.round(200+55*adsT),b=Math.round(204*(1-adsT));
+  ctx.strokeStyle=`rgba(${r},${g},${b},0.8)`;ctx.lineWidth=1.5;
+  const ext=12+extraGap*adsFactor;
+  ctx.beginPath();ctx.arc(mx,my,7+extraGap*0.3,0,Math.PI*2);ctx.stroke();
+  ctx.beginPath();ctx.moveTo(mx-ext,my);ctx.lineTo(mx-gap,my);ctx.stroke();
+  ctx.beginPath();ctx.moveTo(mx+gap,my);ctx.lineTo(mx+ext,my);ctx.stroke();
+  ctx.beginPath();ctx.moveTo(mx,my-ext);ctx.lineTo(mx,my-gap);ctx.stroke();
+  ctx.beginPath();ctx.moveTo(mx,my+gap);ctx.lineTo(mx,my+ext);ctx.stroke();
+  // Center dot - red when spread, green when ADS
+  ctx.fillStyle=adsT>0.7?'#0f0':adsT>0.3?'#ff0':'#f44';
+  ctx.fillRect(mx-1,my-1,2,2);
+  // ADS progress bar under crosshair
+  if(adsT>0.01){
+    const barW=30,barH=3,bx=mx-barW/2,by=my+18;
+    ctx.fillStyle='#333';ctx.fillRect(bx,by,barW,barH);
+    ctx.fillStyle='#0f0';ctx.fillRect(bx,by,barW*adsT,barH);
+  }
+}
+function drEnemies(){
+  enemies.forEach(e=>{
+    if(!e.alive)return;
+    if(!isVisible(e.x,e.y))return; // fog check
+    const sx=e.x-cam.x,sy=e.y-cam.y;
+    if(sx<-40||sx>W+40||sy<-40||sy>H+40)return;
+    drawEntity(e.x,e.y,22,22,e.color,'#00000088');
+    drawGun(e.x,e.y,e.angle,12,'#f44');
+    const bw=28,bh=4;
+    ctx.fillStyle='#400';ctx.fillRect(sx-bw/2,sy-18,bw,bh);
+    ctx.fillStyle='#f44';ctx.fillRect(sx-bw/2,sy-18,bw*(e.hp/e.mhp),bh);
+    if(e.state==='alert'){ctx.fillStyle='#ff0';ctx.font='bold 10px monospace';ctx.fillText('!',sx-2,sy-22)}
+  });
+}
+function drFog(){
+  // Draw fog overlay on unexplored and memory tiles
+  const sTX=Math.max(0,Math.floor(cam.x/TILE)),sTY=Math.max(0,Math.floor(cam.y/TILE));
+  const eTX=Math.min(MAP_W,sTX+Math.ceil(W/TILE)+2),eTY=Math.min(MAP_H,sTY+Math.ceil(H/TILE)+2);
+  for(let ty=sTY;ty<eTY;ty++){
+    for(let tx=sTX;tx<eTX;tx++){
+      const state=fogState[ty]?.[tx]||0;
+      if(state===2)continue; // active vision = no fog
+      const sx=tx*TILE-cam.x,sy=ty*TILE-cam.y;
+      if(state===1){ // memory - light fog
+        ctx.fillStyle='#0008';ctx.fillRect(sx,sy,TILE,TILE);
+      }else{ // unexplored - heavy fog
+        ctx.fillStyle='#111c';ctx.fillRect(sx,sy,TILE,TILE);
+      }
+    }
+  }
+}
+
+function drSoundMarkers(){
+  soundMarkers.forEach(m=>{
+    const dx=m.x-player.x,dy=m.y-player.y;
+    const dist=Math.sqrt(dx*dx+dy*dy);
+    if(dist<30)return; // too close, would be visible normally
+    // Place at screen edge in direction of sound
+    const ndx=dx/dist,ndy=dy/dist;
+    const edgeX=player.x-cam.x+ndx*Math.min(W/2-20,dist);
+    const edgeY=player.y-cam.y+ndy*Math.min(H/2-20,dist);
+    // Clamp to screen
+    const ex=Math.max(20,Math.min(W-20,edgeX));
+    const ey=Math.max(20,Math.min(H-20,edgeY));
+    const alpha=m.timer/m.life;
+    ctx.globalAlpha=0.4+alpha*0.6;
+    ctx.fillStyle=m.color;ctx.font='bold 14px monospace';ctx.textAlign='center';
+    ctx.fillText(m.symbol,ex,ey);
+    // Pulsing for new markers
+    if(m.timer>m.life*0.6){
+      const pulse=1+Math.sin(gTime*15)*0.3;
+      ctx.font=`bold ${Math.round(14*pulse)}px monospace`;
+      ctx.fillText(m.symbol,ex,ey);
+    }
+  });
+  ctx.globalAlpha=1;
+}
+
+function drBullets(){
+  bullets.forEach(b=>{
+    const sx=b.x-cam.x,sy=b.y-cam.y;
+    if(sx<-10||sx>W+10||sy<-10||sy>H+10)return;
+    // Only show enemy bullets in vision
+    if(!b.fromPlayer&&!isVisible(b.x,b.y))return;
+    ctx.fillStyle=b.color;ctx.fillRect(sx-2,sy-2,4,4);
+    ctx.fillStyle='#fff';ctx.fillRect(sx-1,sy-1,2,2);
+  });
+}
+function drPickups(){
+  pickups.forEach(p=>{
+    const sx=p.x-cam.x,sy=p.y-cam.y;if(sx<-10||sx>W+10||sy<-10||sy>H+10)return;
+    if(!isVisible(p.x,p.y))return; // fog check
+    if(p.type==='weapon'){ctx.fillStyle='#222';ctx.fillRect(sx-7,sy-5,14,10);ctx.fillStyle=p.color;ctx.fillRect(sx-5,sy-3,10,6)}
+    else{ctx.fillStyle=p.color;ctx.fillRect(sx-5,sy-5,10,10);ctx.fillStyle='#fff';ctx.fillRect(sx-2,sy-2,4,4)}
+  });
+}
+function drParticles(){
+  particles.forEach(p=>{
+    const sx=p.x-cam.x,sy=p.y-cam.y;
+    ctx.globalAlpha=Math.max(0,Math.min(1,p.life/0.6));
+    ctx.fillStyle=p.color;ctx.fillRect(sx-1.5,sy-1.5,3,3);
+  });
+  ctx.globalAlpha=1;
+  grenades.forEach(n=>{
+    if(!isVisible(n.x,n.y))return; // fog check
+    const sx=n.x-cam.x,sy=n.y-cam.y;
+    ctx.fillStyle=n.isScanner?'#0ff':'#f80';ctx.beginPath();ctx.arc(sx,sy,5,0,Math.PI*2);ctx.fill();
+    if(n.timer<0.35){ctx.strokeStyle=n.isScanner?'#0ff':'#ff0';ctx.lineWidth=2;ctx.beginPath();ctx.arc(sx,sy,10+(0.35-n.timer)*50,0,Math.PI*2);ctx.stroke()}
+  });
+}
+function drHUD(){
+  const w=WEAPONS[player.wep];
+  // HP/Stamina bars
+  ctx.fillStyle='#000a';ctx.fillRect(8,8,210,56);
+  ctx.fillStyle='#400';ctx.fillRect(12,12,200,16);
+  ctx.fillStyle=player.hp>30?'#4f4':'#f44';ctx.fillRect(12,12,200*(player.hp/player.maxHp),16);
+  ctx.fillStyle='#fff';ctx.font='bold 11px monospace';ctx.textAlign='left';ctx.fillText('HP '+Math.ceil(player.hp)+'/'+player.maxHp,16,25);
+  ctx.fillStyle='#224';ctx.fillRect(12,32,200,14);
+  ctx.fillStyle='#48c';ctx.fillRect(12,32,200*(player.stamina/player.maxStamina),14);
+  ctx.fillText('STA',16,44);
+  // Weapon info
+  ctx.fillStyle='#000a';ctx.fillRect(W-210,8,206,44);
+  ctx.fillStyle=w.color;ctx.font='12px monospace';ctx.fillText(w.name,W-204,24);
+  ctx.fillStyle='#fff';ctx.fillText(player.reloading?'[换弹中...]':'弹药: '+player.ammo+'/'+w.mag,W-204,42);
+  // Spread meter
+  const spreadPct=w.spreadMax?Math.round(player.cSpread/(w.spread*(w.spreadMax-1)||0.01)*100):0;
+  const spreadBarW=50,spreadBarH=6;
+  ctx.fillStyle='#333';ctx.fillRect(W-210,52,spreadBarW,spreadBarH);
+  ctx.fillStyle=spreadPct>70?'#f44':spreadPct>30?'#f80':'#4f4';
+  ctx.fillRect(W-210,52,spreadBarW*Math.min(1,spreadPct/100),spreadBarH);
+  ctx.fillStyle='#888';ctx.font='8px monospace';ctx.fillText('扩散',W-210,66);
+  // Extraction status
+  ctx.font='11px monospace';ctx.textAlign='right';
+  extZones.forEach((ez,i)=>{
+    ctx.fillStyle=ez.active?'#0c8':'#666';
+    ctx.fillText(ez.label+(ez.active?' [开放]':' [等待]'),W-12,62+i*18);
+  });
+  // Bottom bar
+  ctx.textAlign='left';
+  const min=Math.floor(gTime/60),sec=String(Math.floor(gTime)%60).padStart(2,'0');
+  ctx.fillStyle='#fff';ctx.font='12px monospace';
+  ctx.fillText('背包 '+backpack.length+'/'+bpMax+'  |  安全箱 '+secure.length+'/2  |  '+min+':'+sec,10,H-8);
+  // Controls
+  // Vision status
+  const vR=Math.round(visionRadius),vA=Math.round(visionAngle);
+  ctx.fillStyle='#aaa';ctx.textAlign='right';ctx.fillText('视野: '+vR+'px/'+vA+'°'+(flareActive>0?' [信号弹]':''),W-12,100);
+  if(sensorActive>0)ctx.fillText('[心跳传感器] '+Math.ceil(sensorActive)+'s',W-12,116);
+
+  // ADS indicator
+  if(player.adsT>0.01){
+    const adsX=W/2-20,adsY=H-30;
+    ctx.fillStyle='#333';ctx.fillRect(adsX-1,adsY-1,42,12);
+    ctx.fillStyle=player.adsT>0.9?'#0f0':player.adsT>0.4?'#ff0':'#fff';
+    ctx.font='bold 10px monospace';ctx.textAlign='center';
+    ctx.fillText(player.adsT>0.9?'ADS':player.adsT>0.4?'开镜中...':'准星收束',W/2,adsY+10);
+  }
+  ctx.fillStyle='#888';ctx.textAlign='center';ctx.font='10px monospace';
+  ctx.fillText('WASD移动 | 左键射击 | 右键开镜 | R换弹 | E交互 | TAB背包 | H医疗 | G投掷 | K传感器 | F信号弹',W/2,H-8);
+  // Message
+  if(msgTimer>0){
+    ctx.fillStyle='#fffa';ctx.font='bold 14px monospace';ctx.textAlign='center';
+    ctx.fillText(msgText,W/2,H/2-70);
+  }
+}
+function drMinimap(){
+  const mw=130,mh=95,mx=W-mw-12,my=H-mh-12;
+  const sx=mw/MAP_W,sy=mh/MAP_H;
+  ctx.fillStyle='#000c';ctx.fillRect(mx-2,my-2,mw+4,mh+4);
+  // Terrain - only show explored (fogState >= 1) or always show if in vision
+  for(let y=0;y<MAP_H;y++)for(let x=0;x<MAP_W;x++){
+    const fs=fogState[y]?.[x]||0;
+    if(fs===0)continue; // unexplored = black on minimap
+    const alpha=fs===2?1:0.4;
+    if(mapData[y][x]===1){ctx.fillStyle='#555';ctx.globalAlpha=alpha}
+    else if(mapData[y][x]===2){ctx.fillStyle='#246';ctx.globalAlpha=alpha}
+    else if(mapData[y][x]===4){ctx.fillStyle='#0a6';ctx.globalAlpha=1} // always show extract
+    else continue;
+    ctx.fillRect(mx+Math.floor(x*sx),my+Math.floor(y*sy),Math.ceil(sx),Math.ceil(sy));
+  }
+  ctx.globalAlpha=1;
+  // Player
+  ctx.fillStyle='#4af';ctx.fillRect(mx+player.x/TILE*sx-1.5,my+player.y/TILE*sy-1.5,3,3);
+  // Enemies - only visible ones
+  enemies.forEach(e=>{
+    if(!e.alive)return;
+    if(!isVisible(e.x,e.y))return;
+    ctx.fillStyle=e.type==='boss'?'#f0f':'#e44';
+    ctx.fillRect(mx+e.x/TILE*sx,my+e.y/TILE*sy,1.5,1.5);
+  });
+  // Sensor direction arrow on minimap
+  if(sensorActive>0&&sensorDir!==0){
+    ctx.strokeStyle='#f0f';ctx.lineWidth=1.5;
+    const pcx=mx+player.x/TILE*sx,pcy=my+player.y/TILE*sy;
+    ctx.beginPath();ctx.moveTo(pcx,pcy);
+    ctx.lineTo(pcx+Math.cos(sensorDir)*20,pcy+Math.sin(sensorDir)*20);
+    ctx.stroke();
+    ctx.fillStyle='#f0f';ctx.beginPath();ctx.arc(pcx+Math.cos(sensorDir)*20,pcy+Math.sin(sensorDir)*20,3,0,Math.PI*2);ctx.fill();
+  }
+  // Extraction zones
+  extZones.forEach(ez=>{ctx.strokeStyle=ez.active?'#0f6':'#666';ctx.lineWidth=1.5;ctx.strokeRect(mx+ez.x*sx,my+ez.y*sy,ez.w*sx,ez.h*sy)});
+  ctx.strokeStyle='#fff3';ctx.lineWidth=0.5;
+  ctx.strokeRect(mx,my,mw,mh);
+}
+
+// ==================== UI SCREENS ====================
+function btn(x,y,w,h,txt,color='#333',fs='14px'){
+  ctx.fillStyle=color;ctx.fillRect(x,y,w,h);
+  ctx.strokeStyle='#fff';ctx.lineWidth=2;ctx.strokeRect(x,y,w,h);
+  ctx.fillStyle='#fff';ctx.font=fs+' monospace';ctx.textAlign='center';
+  const lines=txt.split('\n');
+  lines.forEach((l,i)=>ctx.fillText(l,x+w/2,y+h/2-(lines.length-1)*9+i*18));
+}
+function drMenu(){
+  ctx.fillStyle='#0d0d0d';ctx.fillRect(0,0,W,H);
+  ctx.fillStyle='#f80';ctx.font='bold 52px monospace';ctx.textAlign='center';ctx.fillText('撤 离',W/2,H/2-120);
+  ctx.font='bold 28px monospace';ctx.fillText('E X T R A C T I O N',W/2,H/2-70);
+  ctx.fillStyle='#888';ctx.font='14px monospace';ctx.fillText('俯视角 PVE 像素风撤离射击',W/2,H/2-35);
+  btn(W/2-110,H/2+20,220,50,'开 始 游 戏','#3a3','16px');
+  btn(W/2-110,H/2+85,220,45,'装 备 配 置','#36a','14px');
+  ctx.fillStyle='#555';ctx.font='11px monospace';ctx.textAlign='center';
+  ctx.fillText('WASD移动 | 左键射击 | 右键开镜 | R换弹 | E交互 | TAB背包',W/2,H-25);
+}
+function drLoadout(){
+  ctx.fillStyle='#0d0d0d';ctx.fillRect(0,0,W,H);
+  ctx.fillStyle='#fff';ctx.font='bold 26px monospace';ctx.textAlign='center';ctx.fillText('装 备 配 置',W/2,45);
+  ctx.fillStyle='#aaa';ctx.font='13px monospace';ctx.textAlign='left';ctx.fillText('选择主武器:',80,100);
+  Object.entries(WEAPONS).forEach(([k,w],i)=>{
+    const row=i<5?0:1, col=i<5?i:i-5;
+    const bx=80+col*168,by=row===0?115:185;
+    btn(bx,by,155,58,w.name+'\n伤'+w.dmg+'|扩'+w.spread.toFixed(2)+'|'+w.rarity,loadout.weapon===k?'#4a4':'#333','9px');
+  });
+  ctx.fillStyle='#aaa';ctx.font='13px monospace';ctx.fillText('选择护甲:',80,270);
+  Object.entries(ARMORS).forEach(([k,a],i)=>{
+    const bx=80+i*190,by=285;
+    btn(bx,by,160,40,a.name+' (减伤:'+Math.round(a.dr*100)+'%)',loadout.armor===k?'#48c':'#333','12px');
+  });
+  ctx.fillStyle='#aaa';ctx.font='13px monospace';ctx.fillText('仓库 | 资金: $'+stashGold,80,360);
+  let sy=385;
+  stash.forEach(s=>{const d=ITEMS.find(dd=>dd.id===s.item);if(!d)return;ctx.fillStyle=d.color;ctx.fillText(d.name+' x'+s.qty,90,sy);sy+=20});
+  btn(W/2-110,H-100,220,50,'部 署 进 图','#3a3','16px');
+  btn(W/2-110,H-40,220,35,'返 回 菜 单','#555','12px');
+}
+function drInventory(){
+  ctx.fillStyle='#000d';ctx.fillRect(0,0,W,H);
+  ctx.fillStyle='#fff';ctx.font='bold 20px monospace';ctx.textAlign='center';
+  ctx.fillText('背 包  [TAB关闭]  |  点击物品可移入/移出安全箱',W/2,40);
+  const w=WEAPONS[player.wep];
+  ctx.font='13px monospace';ctx.textAlign='left';
+  ctx.fillText('武器: '+w.name+'  |  弹药: '+player.ammo+'/'+w.mag+'  |  护甲: '+ARMORS[player.armor].name,80,75);
+  ctx.fillStyle='#fff';ctx.fillText('背包 ('+backpack.length+'/'+bpMax+'):',80,105);
+  backpack.forEach((item,i)=>{
+    const d=ITEMS.find(dd=>dd.id===item.id);
+    ctx.fillStyle=d?.color||'#ccc';
+    let hint='';
+    if(d?.heal)hint=' [+H]';else if(d?.scan)hint=' [+G优先]';else if(d?.sensor)hint=' [+K]';else if(d?.flare)hint=' [+F]';else if(d?.dmg)hint=' [+G]';
+    ctx.fillText((i+1)+'. '+(d?.name||item.id)+' x'+item.qty+hint,90,130+i*22);
+  });
+  ctx.fillStyle='#fff';ctx.fillText('安全箱 ('+secure.length+'/2, 死亡保留):',80,390);
+  secure.forEach((item,i)=>{const d=ITEMS.find(dd=>dd.id===item.id);ctx.fillStyle=d?.color||'#ccc';ctx.fillText((d?.name||item.id)+' x'+item.qty,90,415+i*22)});
+  ctx.fillStyle='#888';ctx.textAlign='center';ctx.font='11px monospace';
+  ctx.fillText('点击物品 → 放入安全箱  |  右键开镜  |  H医疗 G投掷 K传感器 F信号弹',W/2,500);
+}
+function drExtract(){
+  ctx.fillStyle='#000d';ctx.fillRect(0,0,W,H);
+  const total=backpack.reduce((s,i)=>{const d=ITEMS.find(dd=>dd.id===i.id);return s+(d?.value||0)*i.qty},0);
+  ctx.fillStyle='#0f6';ctx.font='bold 38px monospace';ctx.textAlign='center';ctx.fillText('撤 离 成 功',W/2,H/2-70);
+  ctx.fillStyle='#fff';ctx.font='18px monospace';
+  ctx.fillText('获得物品: '+backpack.length+' 件',W/2,H/2-15);
+  ctx.fillText('总价值: $'+total+'  |  仓库资金: $'+stashGold,W/2,H/2+18);
+  btn(W/2-100,H/2+70,200,50,'返 回 基 地','#3a3','15px');
+}
+function drDeath(){
+  ctx.fillStyle='#000d';ctx.fillRect(0,0,W,H);
+  ctx.fillStyle='#f44';ctx.font='bold 38px monospace';ctx.textAlign='center';ctx.fillText('你 死 了',W/2,H/2-70);
+  ctx.fillStyle='#aaa';ctx.font='15px monospace';
+  ctx.fillText('装备已丢失 | 安全箱 '+secure.length+' 件物品已保留',W/2,H/2-15);
+  btn(W/2-100,H/2+60,200,50,'返 回 基 地','#a33','15px');
+}
+
+// ==================== CLICK HANDLER ====================
+canvas.addEventListener('click',e=>{
+  const r=canvas.getBoundingClientRect(),sx=W/r.width,sy=H/r.height;
+  const cx=(e.clientX-r.left)*sx,cy=(e.clientY-r.top)*sy;
+
+  if(gs===STATE.MENU){
+    if(cx>W/2-110&&cx<W/2+110){
+      if(cy>H/2+20&&cy<H/2+70)startGame();
+      if(cy>H/2+85&&cy<H/2+130)gs=STATE.LOADOUT;
+    }
+  }else if(gs===STATE.LOADOUT){
+    Object.entries(WEAPONS).forEach(([k,w],i)=>{const r=i<5?0:1,c=i<5?i:i-5;const bx=80+c*168,by=r===0?115:185;if(cx>bx&&cx<bx+155&&cy>by&&cy<by+58)loadout.weapon=k});
+    Object.entries(ARMORS).forEach(([k,a],i)=>{const bx=80+i*190,by=285;if(cx>bx&&cx<bx+160&&cy>by&&cy<by+40)loadout.armor=k});
+    if(cx>W/2-110&&cx<W/2+110){if(cy>H-100&&cy<H-50)startGame();if(cy>H-40&&cy<H-5)gs=STATE.MENU}
+  }else if(gs===STATE.EXTRACTED||gs===STATE.DEAD){
+    if(cx>W/2-100&&cx<W/2+100&&cy>H/2+60&&cy<H/2+120)gs=STATE.MENU;
+  }else if(gs===STATE.INV){
+    backpack.forEach((item,i)=>{const iy=130+i*22;if(cx>80&&cx<620&&cy>iy-10&&cy<iy+10&&secure.length<2){secure.push({...item});backpack.splice(i,1);snd(500,'sine',0.06,0.1)}});
+    secure.forEach((item,i)=>{const iy=415+i*22;if(cx>80&&cx<620&&cy>iy-10&&cy<iy+10&&backpack.length<bpMax){backpack.push({...item});secure.splice(i,1);snd(500,'sine',0.06,0.1)}});
+    if(cy<65||cy>480)gs=STATE.PLAYING;
+  }
+});
+
+// ==================== GAME LOOP ====================
+function update(dt){
+  if(gs!==STATE.PLAYING)return;
+  const rd=Math.min(dt,0.1);
+  gTime+=rd;
+
+  // Fog of war (throttled to every 3 frames)
+  fogTimer+=rd;if(fogTimer>0.05){fogTimer=0;updateFog()}
+  // Sensor timer
+  if(sensorActive>0){sensorActive-=rd;if(sensorActive<=0){sensorDir=0;showMsg('心跳传感器已失效')}}
+  // Flare timer
+  if(flareActive>0){flareActive-=rd;if(flareActive<=0){flareBoost=0;showMsg('信号弹效果已消退')}}
+
+  // Player
+  if(player&&player.alive)player.update(rd);
+
+  // Enemies
+  enemies.forEach(e=>e.update(rd));
+
+  // Bullets
+  for(let i=bullets.length-1;i>=0;i--){
+    const b=bullets[i];
+    b.x+=b.vx*rd*60;b.y+=b.vy*rd*60;b.life-=rd;
+    if(b.life<=0){bullets.splice(i,1);continue}
+    if(isSolid(Math.floor(b.x/TILE),Math.floor(b.y/TILE))){spawnP(b.x,b.y,0,2,'#fff');bullets.splice(i,1);continue}
+    if(b.fromPlayer){
+      for(const e of enemies){
+        if(!e.alive)continue;
+        const dx=b.x-e.x,dy=b.y-e.y;
+        if(dx*dx+dy*dy<18*18){e.takeDmg(b.dmg);spawnP(b.x,b.y,0,3,'#f80');bullets.splice(i,1);break}
+      }
+    }else{
+      if(player&&player.alive){
+        const dx=b.x-player.x,dy=b.y-player.y;
+        if(dx*dx+dy*dy<16*16){player.takeDmg(b.dmg);spawnP(b.x,b.y,0,3,'#f44');bullets.splice(i,1)}
+      }
+    }
+  }
+
+  // Grenades (including scanner)
+  for(let i=grenades.length-1;i>=0;i--){
+    const n=grenades[i];
+    n.x+=n.vx*rd*60;n.y+=n.vy*rd*60;n.timer-=rd;
+    if(n.timer<=0&&!n.boom){
+      n.boom=true;
+      if(n.isScanner){
+        // Scanner: reveal enemies in radius
+        enemies.forEach(e=>{if(!e.alive)return;const dx=n.x-e.x,dy=n.y-e.y;if(dx*dx+dy*dy<120*120){
+          // Mark area as visible temporarily
+          for(let fy=Math.max(0,Math.floor(e.y/TILE)-4);fy<Math.min(MAP_H,Math.floor(e.y/TILE)+5);fy++){
+            for(let fx=Math.max(0,Math.floor(e.x/TILE)-4);fx<Math.min(MAP_W,Math.floor(e.x/TILE)+5);fx++){
+              fogState[fy][fx]=2;
+            }
+          }
+        }});
+        spawnP(n.x,n.y,0,25,'#0ff');snd(800,'sine',0.2,0.3);
+        showMsg('扫描完成！区域敌人已标记');
+      }else{
+        // Regular grenade
+        enemies.forEach(e=>{if(!e.alive)return;const dx=n.x-e.x,dy=n.y-e.y;if(dx*dx+dy*dy<90*90)e.takeDmg(100)});
+        if(player&&player.alive){const dx=n.x-player.x,dy=n.y-player.y;if(dx*dx+dy*dy<70*70)player.takeDmg(50)}
+        spawnP(n.x,n.y,0,20,'#f80');snd(30,'square',0.3,0.4);
+        addSoundMarker(n.x,n.y,'explosion');
+      }
+      grenades.splice(i,1);
+    }
+  }
+
+  // Particles
+  for(let i=particles.length-1;i>=0;i--){const p=particles[i];p.x+=p.vx*rd*60;p.y+=p.vy*rd*60;p.life-=rd;if(p.life<=0)particles.splice(i,1)}
+
+  // Sensor direction update
+  if(sensorActive>0){
+    let minDist=Infinity;
+    enemies.forEach(e=>{
+      if(!e.alive)return;
+      const dx=e.x-player.x,dy=e.y-player.y,dist=dx*dx+dy*dy;
+      if(dist<minDist){minDist=dist;sensorDir=Math.atan2(dy,dx)}
+    });
+    if(minDist===Infinity)sensorDir=0;
+  }
+
+  // Sound markers
+  for(let i=soundMarkers.length-1;i>=0;i--){
+    soundMarkers[i].timer-=rd;
+    if(soundMarkers[i].timer<=0)soundMarkers.splice(i,1);
+  }
+
+  // Timed extraction
+  if(gTime>900&&extZones[2]&&!extZones[2].active){extZones[2].active=true;showMsg('[!] 撤离点C已激活 (15分钟)')}
+
+  // Cleanup
+  enemies=enemies.filter(e=>e.alive);
+  if(msgTimer>0)msgTimer-=rd;
+
+  // Camera
+  cam.x=Math.max(0,Math.min(player.x-W/2,MAP_W*TILE-W));
+  cam.y=Math.max(0,Math.min(player.y-H/2,MAP_H*TILE-H));
+}
+
+function render(){
+  ctx.fillStyle='#111';ctx.fillRect(0,0,W,H);
+  if(gs===STATE.MENU){drMenu();return}
+  if(gs===STATE.LOADOUT){drLoadout();return}
+  if(gs===STATE.EXTRACTED){drExtract();return}
+  if(gs===STATE.DEAD){drDeath();return}
+  try{
+    drMap();drFog();drSoundMarkers();drPickups();drBullets();drEnemies();drPlayer();drParticles();drHUD();drMinimap();
+    if(gs===STATE.INV)drInventory();
+  }catch(e){
+    ctx.fillStyle='#f00';ctx.font='14px monospace';ctx.textAlign='center';
+    ctx.fillText('Render Error: '+e.message,W/2,H/2);
+    console.error(e);
+  }
+}
+
+let lt=0;
+(function loop(t){
+  const dt=lt?(t-lt)/1000:0.016;lt=t;
+  try{update(dt)}catch(e){console.error('Update error:',e)}
+  try{render()}catch(e){console.error('Render error:',e)}
+  requestAnimationFrame(loop);
+})();
+
+// Init map for menu background
+genMap();
+console.log('撤离射击游戏就绪');
+console.log('操作: WASD移动 | 鼠标瞄准 | 按住左键射击 | R换弹 | E交互 | TAB背包');
+</script>
+</body>
+</html>
